@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: la-maison-famille
+    runtime: python
+    plan: free
+    buildCommand: ""
+    startCommand: "python3 server.py"

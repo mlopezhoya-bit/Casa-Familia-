@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>La Maison — Tâches ménagères en famille</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- En-tête -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">🏠</div>
+        <div>
+          <h1>La Maison</h1>
+          <p class="subtitle" id="today-label">Organisation familiale</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="progress-pill" title="Progression des tâches">
+          <span class="progress-text" id="progress-text">0 / 0 faites</span>
+          <div class="progress-bar-wrap">
+            <div class="progress-bar-fill" id="progress-bar-fill"></div>
+          </div>
+        </div>
+        <button class="btn btn-primary" id="btn-open-new-chore">
+          <span>+</span> Nouvelle tâche
+        </button>
+      </div>
+    </header>
+
+    <!-- Sélecteur de membre actif ("Qui es-tu ?") -->
+    <section class="who-bar" aria-label="Membre actif">
+      <span class="who-label">Qui es-tu ?</span>
+      <div class="who-pills" id="who-pills"></div>
+    </section>
+
+    <!-- Navigation par onglets -->
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="tasks" role="tab" aria-selected="true">
+        <span>✅</span> Tâches
+      </button>
+      <button class="tab" data-tab="schedule" role="tab" aria-selected="false">
+        <span>📅</span> Planning
+      </button>
+      <button class="tab" data-tab="family" role="tab" aria-selected="false">
+        <span>🏆</span> Famille & Points
+      </button>
+    </nav>
+
+    <!-- ONGLET 1 : TÂCHES -->
+    <main id="tab-tasks" class="tab-panel active">
+      <!-- Ajout rapide -->
+      <form class="quick-add" id="quick-add-form">
+        <input
+          type="text"
+          id="quick-add-input"
+          placeholder="Ajouter une tâche rapidement (ex : Sortir les poubelles)..."
+          autocomplete="off"
+          required
+        />
+        <select id="quick-add-room" aria-label="Pièce">
+          <option value="Général">🏠 Général</option>
+          <option value="Cuisine">🍳 Cuisine</option>
+          <option value="Salon">🛋️ Salon</option>
+          <option value="Salle de bain">🚿 Salle de bain</option>
+          <option value="Chambres">🛏️ Chambres</option>
+          <option value="Extérieur">🌿 Extérieur</option>
+        </select>
+        <button type="submit" class="btn btn-secondary">Ajouter</button>
+      </form>
+
+      <!-- Filtres -->
+      <div class="filters-row">
+        <div class="room-pills" id="room-filters">
+          <button class="pill active" data-room="all">Toutes</button>
+          <button class="pill" data-room="Cuisine">🍳 Cuisine</button>
+          <button class="pill" data-room="Salon">🛋️ Salon</button>
+          <button class="pill" data-room="Salle de bain">🚿 Salle de bain</button>
+          <button class="pill" data-room="Chambres">🛏️ Chambres</button>
+          <button class="pill" data-room="Extérieur">🌿 Extérieur</button>
+          <button class="pill" data-room="Général">🏠 Général</button>
+        </div>
+
+        <div class="filter-controls">
+          <label class="toggle-check">
+            <input type="checkbox" id="filter-only-mine" />
+            <span>Mes tâches uniquement</span>
+          </label>
+          <label class="toggle-check">
+            <input type="checkbox" id="filter-hide-done" />
+            <span>Masquer terminées</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- Liste des tâches -->
+      <div class="chore-list" id="chore-list"></div>
+    </main>
+
+    <!-- ONGLET 2 : PLANNING -->
+    <main id="tab-schedule" class="tab-panel">
+      <div class="schedule-grid" id="schedule-grid"></div>
+    </main>
+
+    <!-- ONGLET 3 : FAMILLE & POINTS -->
+    <main id="tab-family" class="tab-panel">
+      <div class="family-layout">
+        <section class="card">
+          <div class="card-header">
+            <h2>Membres de la famille</h2>
+            <div class="card-header-actions">
+              <button class="btn btn-ghost btn-sm" id="btn-reset-points" title="Remettre les points à zéro">
+                Réinitialiser points
+              </button>
+              <button class="btn btn-primary btn-sm" id="btn-open-new-member">
+                + Ajouter un membre
+              </button>
+            </div>
+          </div>
+          <div class="members-grid" id="members-grid"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>Activité récente</h2>
+          </div>
+          <div class="history-list" id="history-list"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- MODAL TÂCHE -->
+  <div class="modal-backdrop" id="chore-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="chore-modal-title">
+      <div class="modal-header">
+        <h3 id="chore-modal-title">Nouvelle tâche</h3>
+        <button class="icon-btn" id="btn-close-chore-modal" aria-label="Fermer">✕</button>
+      </div>
+      <form id="chore-form" class="modal-body">
+        <input type="hidden" id="chore-id" />
+
+        <label class="field">
+          <span>Nom de la tâche *</span>
+          <input type="text" id="chore-title" placeholder="Ex : Passer l'aspirateur" required />
+        </label>
+
+        <div class="field-row">
+          <label class="field">
+            <span>Pièce</span>
+            <select id="chore-room">
+              <option value="Général">🏠 Général</option>
+              <option value="Cuisine">🍳 Cuisine</option>
+              <option value="Salon">🛋️ Salon</option>
+              <option value="Salle de bain">🚿 Salle de bain</option>
+              <option value="Chambres">🛏️ Chambres</option>
+              <option value="Extérieur">🌿 Extérieur</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Fréquence</span>
+            <select id="chore-frequency">
+              <option value="once">Une fois</option>
+              <option value="daily">Tous les jours</option>
+              <option value="weekly">Chaque semaine</option>
+              <option value="monthly">Chaque mois</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="field-row">
+          <label class="field">
+            <span>Assignée à</span>
+            <select id="chore-assigned">
+              <option value="">À tour de rôle / Libre</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Date prévue</span>
+            <input type="date" id="chore-due" />
+          </label>
+        </div>
+
+        <label class="field">
+          <span>Points (récompense)</span>
+          <input type="number" id="chore-points" min="1" max="500" value="15" />
+        </label>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" id="btn-cancel-chore">Annuler</button>
+          <button type="submit" class="btn btn-primary">Enregistrer</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL MEMBRE -->
+  <div class="modal-backdrop" id="member-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="member-modal-title">
+      <div class="modal-header">
+        <h3 id="member-modal-title">Nouveau membre</h3>
+        <button class="icon-btn" id="btn-close-member-modal" aria-label="Fermer">✕</button>
+      </div>
+      <form id="member-form" class="modal-body">
+        <input type="hidden" id="member-id" />
+
+        <label class="field">
+          <span>Prénom *</span>
+          <input type="text" id="member-name" placeholder="Ex : Camille" required />
+        </label>
+
+        <div class="field">
+          <span>Avatar</span>
+          <div class="emoji-picker" id="emoji-picker">
+            <button type="button" class="emoji-opt active" data-emoji="👩">👩</button>
+            <button type="button" class="emoji-opt" data-emoji="👨">👨</button>
+            <button type="button" class="emoji-opt" data-emoji="👧">👧</button>
+            <button type="button" class="emoji-opt" data-emoji="👦">👦</button>
+            <button type="button" class="emoji-opt" data-emoji="🧑">🧑</button>
+            <button type="button" class="emoji-opt" data-emoji="👵">👵</button>
+            <button type="button" class="emoji-opt" data-emoji="👴">👴</button>
+            <button type="button" class="emoji-opt" data-emoji="🐶">🐶</button>
+            <button type="button" class="emoji-opt" data-emoji="🐱">🐱</button>
+          </div>
+          <input type="hidden" id="member-avatar" value="👩" />
+        </div>
+
+        <div class="field">
+          <span>Couleur</span>
+          <div class="color-picker" id="color-picker">
+            <button type="button" class="color-opt active" data-color="#D96B43" style="background:#D96B43"></button>
+            <button type="button" class="color-opt" data-color="#2F6F5E" style="background:#2F6F5E"></button>
+            <button type="button" class="color-opt" data-color="#D99B26" style="background:#D99B26"></button>
+            <button type="button" class="color-opt" data-color="#3B6FB6" style="background:#3B6FB6"></button>
+            <button type="button" class="color-opt" data-color="#8B5CF6" style="background:#8B5CF6"></button>
+            <button type="button" class="color-opt" data-color="#DB2777" style="background:#DB2777"></button>
+          </div>
+          <input type="hidden" id="member-color" value="#D96B43" />
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" id="btn-cancel-member">Annuler</button>
+          <button type="submit" class="btn btn-primary">Enregistrer</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
