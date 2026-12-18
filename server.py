@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Serveur local pour l'application familiale de gestion des tâches ménagères.
-Utilise uniquement la bibliothèque standard Python (http.server + sqlite3).
+Serveur pour l'application familiale de gestion des tâches ménagères.
+Utilise PostgreSQL si DATABASE_URL est défini (idéal pour Render/Neon),
+sinon SQLite en local sans aucune dépendance externe.
 """
 
 import json
@@ -16,30 +17,89 @@ from urllib.parse import urlparse
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "chores.db"))
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+
+if DATABASE_URL:
+    import psycopg2
+    import psycopg2.extras
+
+
+class DBConnection:
+    """Enveloppe unifiée pour SQLite et PostgreSQL."""
+
+    def __init__(self):
+        self.is_pg = bool(DATABASE_URL)
+        if self.is_pg:
+            url = DATABASE_URL
+            if url.startswith("postgres://"):
+                url = "postgresql://" + url[len("postgres://") :]
+            self.conn = psycopg2.connect(url, cursor_factory=psycopg2.extras.RealDictCursor)
+        else:
+            self.conn = sqlite3.connect(DB_PATH)
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA foreign_keys = ON")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            self.conn.commit()
+        else:
+            self.conn.rollback()
+        self.conn.close()
+
+    def _prep(self, sql):
+        return sql.replace("?", "%s") if self.is_pg else sql
+
+    def execute(self, sql, params=()):
+        cur = self.conn.cursor()
+        cur.execute(self._prep(sql), params)
+        return cur
+
+    def executemany(self, sql, seq):
+        cur = self.conn.cursor()
+        cur.executemany(self._prep(sql), seq)
+        return cur
+
+    def fetchone(self, sql, params=()):
+        row = self.execute(sql, params).fetchone()
+        return dict(row) if row is not None else None
+
+    def fetchall(self, sql, params=()):
+        return [dict(r) for r in self.execute(sql, params).fetchall()]
+
+    def insert_returning_id(self, sql, params=()):
+        if self.is_pg:
+            row = self.execute(sql + " RETURNING id", params).fetchone()
+            return row["id"]
+        cur = self.execute(sql, params)
+        return cur.lastrowid
 
 
 def get_conn():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    return DBConnection()
 
 
 def init_db():
-    with get_conn() as conn:
-        conn.executescript(
-            """
+    pk = "SERIAL PRIMARY KEY" if DATABASE_URL else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    with get_conn() as db:
+        db.execute(
+            f"""
             CREATE TABLE IF NOT EXISTS members (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk},
                 name TEXT NOT NULL,
                 avatar TEXT NOT NULL DEFAULT '🧑',
                 color TEXT NOT NULL DEFAULT '#2F6F5E',
                 points INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
-            );
-
+            )
+            """
+        )
+        db.execute(
+            f"""
             CREATE TABLE IF NOT EXISTS chores (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk},
                 title TEXT NOT NULL,
                 room TEXT NOT NULL DEFAULT 'Général',
                 frequency TEXT NOT NULL DEFAULT 'once',
@@ -50,10 +110,13 @@ def init_db():
                 completed_by INTEGER REFERENCES members(id) ON DELETE SET NULL,
                 completed_at TEXT,
                 created_at TEXT NOT NULL
-            );
-
+            )
+            """
+        )
+        db.execute(
+            f"""
             CREATE TABLE IF NOT EXISTS history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk},
                 chore_id INTEGER,
                 chore_title TEXT NOT NULL,
                 room TEXT NOT NULL,
@@ -61,12 +124,12 @@ def init_db():
                 member_name TEXT NOT NULL,
                 points INTEGER NOT NULL DEFAULT 0,
                 completed_at TEXT NOT NULL
-            );
+            )
             """
         )
 
-        count = conn.execute("SELECT COUNT(*) FROM members").fetchone()[0]
-        if count == 0:
+        row = db.fetchone("SELECT COUNT(*) AS cnt FROM members")
+        if row["cnt"] == 0:
             now = datetime.now().isoformat(timespec="seconds")
             today = date.today().isoformat()
             tomorrow = (date.today() + timedelta(days=1)).isoformat()
@@ -77,7 +140,7 @@ def init_db():
                 ("Léa", "👧", "#D99B26", 40, now),
                 ("Léo", "👦", "#3B6FB6", 20, now),
             ]
-            conn.executemany(
+            db.executemany(
                 "INSERT INTO members (name, avatar, color, points, created_at) VALUES (?, ?, ?, ?, ?)",
                 members_seed,
             )
@@ -90,7 +153,7 @@ def init_db():
                 ("Nettoyer le lavabo et le miroir", "Salle de bain", "weekly", 20, None, tomorrow, 0, None, None, now),
                 ("Arroser les plantes", "Salon", "weekly", 10, 3, today, 1, 3, now, now),
             ]
-            conn.executemany(
+            db.executemany(
                 """
                 INSERT INTO chores
                     (title, room, frequency, points, assigned_to, due_date, completed, completed_by, completed_at, created_at)
@@ -99,7 +162,7 @@ def init_db():
                 chores_seed,
             )
 
-            conn.execute(
+            db.execute(
                 """
                 INSERT INTO history (chore_id, chore_title, room, member_id, member_name, points, completed_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -108,12 +171,12 @@ def init_db():
             )
 
 
-def refresh_recurring_chores(conn):
+def refresh_recurring_chores(db):
     """Réinitialise automatiquement les tâches récurrentes dont le cycle est passé."""
     today = date.today()
-    rows = conn.execute(
+    rows = db.fetchall(
         "SELECT id, frequency, completed_at FROM chores WHERE completed = 1 AND frequency != 'once'"
-    ).fetchall()
+    )
 
     for row in rows:
         if not row["completed_at"]:
@@ -134,7 +197,7 @@ def refresh_recurring_chores(conn):
             should_reset = True
 
         if should_reset:
-            conn.execute(
+            db.execute(
                 """
                 UPDATE chores
                 SET completed = 0, completed_by = NULL, completed_at = NULL, due_date = ?
@@ -149,7 +212,6 @@ class ChoreHandler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=STATIC_DIR, **kwargs)
 
     def log_message(self, format, *args):
-        # Logs concis
         pass
 
     def send_json(self, payload, status=HTTPStatus.OK):
@@ -173,37 +235,24 @@ class ChoreHandler(SimpleHTTPRequestHandler):
         path = parsed.path
 
         if path == "/api/state":
-            with get_conn() as conn:
-                refresh_recurring_chores(conn)
-                members = [
-                    dict(r)
-                    for r in conn.execute(
-                        "SELECT * FROM members ORDER BY points DESC, id ASC"
-                    ).fetchall()
-                ]
-                chores = [
-                    dict(r)
-                    for r in conn.execute(
-                        """
-                        SELECT c.*,
-                               m.name AS assigned_name, m.avatar AS assigned_avatar, m.color AS assigned_color,
-                               cm.name AS completed_by_name, cm.avatar AS completed_by_avatar
-                        FROM chores c
-                        LEFT JOIN members m ON c.assigned_to = m.id
-                        LEFT JOIN members cm ON c.completed_by = cm.id
-                        ORDER BY c.completed ASC,
-                                 CASE WHEN c.due_date IS NULL THEN 1 ELSE 0 END,
-                                 c.due_date ASC,
-                                 c.id DESC
-                        """
-                    ).fetchall()
-                ]
-                history = [
-                    dict(r)
-                    for r in conn.execute(
-                        "SELECT * FROM history ORDER BY id DESC LIMIT 30"
-                    ).fetchall()
-                ]
+            with get_conn() as db:
+                refresh_recurring_chores(db)
+                members = db.fetchall("SELECT * FROM members ORDER BY points DESC, id ASC")
+                chores = db.fetchall(
+                    """
+                    SELECT c.*,
+                           m.name AS assigned_name, m.avatar AS assigned_avatar, m.color AS assigned_color,
+                           cm.name AS completed_by_name, cm.avatar AS completed_by_avatar
+                    FROM chores c
+                    LEFT JOIN members m ON c.assigned_to = m.id
+                    LEFT JOIN members cm ON c.completed_by = cm.id
+                    ORDER BY c.completed ASC,
+                             CASE WHEN c.due_date IS NULL THEN 1 ELSE 0 END,
+                             c.due_date ASC,
+                             c.id DESC
+                    """
+                )
+                history = db.fetchall("SELECT * FROM history ORDER BY id DESC LIMIT 30")
             self.send_json({"members": members, "chores": chores, "history": history})
             return
 
@@ -229,12 +278,12 @@ class ChoreHandler(SimpleHTTPRequestHandler):
             avatar = (data.get("avatar") or "🧑").strip()
             color = (data.get("color") or "#2F6F5E").strip()
             now = datetime.now().isoformat(timespec="seconds")
-            with get_conn() as conn:
-                cur = conn.execute(
+            with get_conn() as db:
+                new_id = db.insert_returning_id(
                     "INSERT INTO members (name, avatar, color, points, created_at) VALUES (?, ?, ?, 0, ?)",
                     (name, avatar, color, now),
                 )
-                row = dict(conn.execute("SELECT * FROM members WHERE id = ?", (cur.lastrowid,)).fetchone())
+                row = db.fetchone("SELECT * FROM members WHERE id = ?", (new_id,))
             self.send_json(row, HTTPStatus.CREATED)
             return
 
@@ -252,21 +301,21 @@ class ChoreHandler(SimpleHTTPRequestHandler):
             due_date = data.get("due_date") or date.today().isoformat()
             now = datetime.now().isoformat(timespec="seconds")
 
-            with get_conn() as conn:
-                cur = conn.execute(
+            with get_conn() as db:
+                new_id = db.insert_returning_id(
                     """
                     INSERT INTO chores (title, room, frequency, points, assigned_to, due_date, completed, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, 0, ?)
                     """,
                     (title, room, frequency, points, assigned_to, due_date, now),
                 )
-                row = dict(conn.execute("SELECT * FROM chores WHERE id = ?", (cur.lastrowid,)).fetchone())
+                row = db.fetchone("SELECT * FROM chores WHERE id = ?", (new_id,))
             self.send_json(row, HTTPStatus.CREATED)
             return
 
         if path == "/api/points/reset":
-            with get_conn() as conn:
-                conn.execute("UPDATE members SET points = 0")
+            with get_conn() as db:
+                db.execute("UPDATE members SET points = 0")
             self.send_json({"ok": True})
             return
 
@@ -288,36 +337,31 @@ class ChoreHandler(SimpleHTTPRequestHandler):
             member_id = data.get("member_id")
             now = datetime.now().isoformat(timespec="seconds")
 
-            with get_conn() as conn:
-                chore = conn.execute("SELECT * FROM chores WHERE id = ?", (chore_id,)).fetchone()
+            with get_conn() as db:
+                chore = db.fetchone("SELECT * FROM chores WHERE id = ?", (chore_id,))
                 if not chore:
                     self.send_json({"error": "Tâche introuvable"}, HTTPStatus.NOT_FOUND)
                     return
 
                 if chore["completed"] == 0:
-                    # Marquer comme faite
                     who_id = member_id or chore["assigned_to"]
                     member_name = "Famille"
                     if who_id:
-                        m = conn.execute("SELECT id, name FROM members WHERE id = ?", (who_id,)).fetchone()
+                        m = db.fetchone("SELECT id, name FROM members WHERE id = ?", (who_id,))
                         if m:
                             member_name = m["name"]
-                            conn.execute(
+                            db.execute(
                                 "UPDATE members SET points = points + ? WHERE id = ?",
                                 (chore["points"], who_id),
                             )
                         else:
                             who_id = None
 
-                    conn.execute(
-                        """
-                        UPDATE chores
-                        SET completed = 1, completed_by = ?, completed_at = ?
-                        WHERE id = ?
-                        """,
+                    db.execute(
+                        "UPDATE chores SET completed = 1, completed_by = ?, completed_at = ? WHERE id = ?",
                         (who_id, now, chore_id),
                     )
-                    conn.execute(
+                    db.execute(
                         """
                         INSERT INTO history (chore_id, chore_title, room, member_id, member_name, points, completed_at)
                         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -325,23 +369,23 @@ class ChoreHandler(SimpleHTTPRequestHandler):
                         (chore_id, chore["title"], chore["room"], who_id, member_name, chore["points"], now),
                     )
                 else:
-                    # Annuler la complétion
                     prev_who = chore["completed_by"]
                     if prev_who:
-                        conn.execute(
-                            "UPDATE members SET points = MAX(0, points - ?) WHERE id = ?",
+                        clamp_fn = "GREATEST" if db.is_pg else "MAX"
+                        db.execute(
+                            f"UPDATE members SET points = {clamp_fn}(0, points - ?) WHERE id = ?",
                             (chore["points"], prev_who),
                         )
-                    conn.execute(
+                    db.execute(
                         "UPDATE chores SET completed = 0, completed_by = NULL, completed_at = NULL WHERE id = ?",
                         (chore_id,),
                     )
-                    last_hist = conn.execute(
+                    last_hist = db.fetchone(
                         "SELECT id FROM history WHERE chore_id = ? ORDER BY id DESC LIMIT 1",
                         (chore_id,),
-                    ).fetchone()
+                    )
                     if last_hist:
-                        conn.execute("DELETE FROM history WHERE id = ?", (last_hist["id"],))
+                        db.execute("DELETE FROM history WHERE id = ?", (last_hist["id"],))
 
             self.send_json({"ok": True})
             return
@@ -349,8 +393,8 @@ class ChoreHandler(SimpleHTTPRequestHandler):
         # /api/chores/<id>
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "chores":
             chore_id = int(parts[2])
-            with get_conn() as conn:
-                chore = conn.execute("SELECT * FROM chores WHERE id = ?", (chore_id,)).fetchone()
+            with get_conn() as db:
+                chore = db.fetchone("SELECT * FROM chores WHERE id = ?", (chore_id,))
                 if not chore:
                     self.send_json({"error": "Tâche introuvable"}, HTTPStatus.NOT_FOUND)
                     return
@@ -362,7 +406,7 @@ class ChoreHandler(SimpleHTTPRequestHandler):
                 assigned_to = data["assigned_to"] if "assigned_to" in data else chore["assigned_to"]
                 due_date = data["due_date"] if "due_date" in data else chore["due_date"]
 
-                conn.execute(
+                db.execute(
                     """
                     UPDATE chores
                     SET title = ?, room = ?, frequency = ?, points = ?, assigned_to = ?, due_date = ?
@@ -376,15 +420,15 @@ class ChoreHandler(SimpleHTTPRequestHandler):
         # /api/members/<id>
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "members":
             member_id = int(parts[2])
-            with get_conn() as conn:
-                member = conn.execute("SELECT * FROM members WHERE id = ?", (member_id,)).fetchone()
+            with get_conn() as db:
+                member = db.fetchone("SELECT * FROM members WHERE id = ?", (member_id,))
                 if not member:
                     self.send_json({"error": "Membre introuvable"}, HTTPStatus.NOT_FOUND)
                     return
                 name = (data.get("name") if "name" in data else member["name"]).strip()
                 avatar = (data.get("avatar") if "avatar" in data else member["avatar"]).strip()
                 color = (data.get("color") if "color" in data else member["color"]).strip()
-                conn.execute(
+                db.execute(
                     "UPDATE members SET name = ?, avatar = ?, color = ? WHERE id = ?",
                     (name, avatar, color, member_id),
                 )
@@ -399,15 +443,15 @@ class ChoreHandler(SimpleHTTPRequestHandler):
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "chores":
             chore_id = int(parts[2])
-            with get_conn() as conn:
-                conn.execute("DELETE FROM chores WHERE id = ?", (chore_id,))
+            with get_conn() as db:
+                db.execute("DELETE FROM chores WHERE id = ?", (chore_id,))
             self.send_json({"ok": True})
             return
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "members":
             member_id = int(parts[2])
-            with get_conn() as conn:
-                conn.execute("DELETE FROM members WHERE id = ?", (member_id,))
+            with get_conn() as db:
+                db.execute("DELETE FROM members WHERE id = ?", (member_id,))
             self.send_json({"ok": True})
             return
 
@@ -429,10 +473,11 @@ def main():
     init_db()
     port = int(os.environ.get("PORT", "8000"))
     server = ThreadingHTTPServer(("0.0.0.0", port), ChoreHandler)
+    mode = "PostgreSQL (cloud)" if DATABASE_URL else "SQLite (local)"
     local_ip = get_local_ip()
-    print(f"🏠 La Maison (Ménage en Famille) est en ligne !")
+    print(f"🏠 La Maison (Ménage en Famille) est en ligne ! [{mode}]")
     print(f"   • Sur cet ordinateur : http://localhost:{port}")
-    print(f"   • Sur le Wi-Fi familial (téléphones / tablettes) : http://{local_ip}:{port}")
+    print(f"   • Sur le Wi-Fi familial : http://{local_ip}:{port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
